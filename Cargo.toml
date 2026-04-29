@@ -1,0 +1,15 @@
+[package]
+name = "mime-ext-macros"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+csv = "1.4.0"
+proc-macro2 = "1.0.106"
+quote = "1.0.45"
+serde = "1.0.228"
+serde_derive = "1.0.228"
+syn = "2.0.117"
