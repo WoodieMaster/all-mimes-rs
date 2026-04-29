@@ -1,1 +1,1 @@
-# Proc macros for mime-ext
+# Mime type handeling

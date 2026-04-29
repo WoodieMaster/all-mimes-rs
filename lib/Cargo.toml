@@ -1,0 +1,7 @@
+[package]
+name = "all_mimes"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+all_mimes_macro = {path="../macros"}

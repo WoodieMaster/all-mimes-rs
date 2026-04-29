@@ -3,6 +3,32 @@
 version = 4
 
 [[package]]
+name = "all_mimes"
+version = "0.1.0"
+dependencies = [
+ "all_mimes_macro",
+]
+
+[[package]]
+name = "all_mimes_macro"
+version = "0.1.0"
+dependencies = [
+ "csv",
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_derive",
+ "syn",
+]
+
+[[package]]
+name = "all_mimes_test"
+version = "0.1.0"
+dependencies = [
+ "all_mimes",
+]
+
+[[package]]
 name = "csv"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -34,18 +60,6 @@ name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
-
-[[package]]
-name = "mime-ext-macros"
-version = "0.1.0"
-dependencies = [
- "csv",
- "proc-macro2",
- "quote",
- "serde",
- "serde_derive",
- "syn",
-]
 
 [[package]]
 name = "proc-macro2"

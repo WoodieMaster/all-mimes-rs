@@ -89,9 +89,16 @@ fn load_from_file(
     file_path: &Path,
     content_type: ContentType,
 ) -> syn::Result<impl Iterator<Item = syn::Result<(String, MimeInfo)>>> {
+    let base_path = proc_macro::Span::call_site()
+        .local_file()
+        .ok_or_else(|| err("Loading from file not supported here (macro must be in a file)"))?;
+    let base_path = base_path.parent().unwrap();
+
+    dbg!(&base_path);
+
     match content_type {
         ContentType::Csv => {
-            let reader = csv::Reader::from_path(file_path).map_err(|e| err(e))?;
+            let reader = csv::Reader::from_path(base_path.join(file_path)).map_err(|e| err(e))?;
 
             Ok(transform_csv_reader(reader))
         }
@@ -267,7 +274,7 @@ fn generate_mime_ext_impl(input: Pm2TokenStream) -> Result<Pm2TokenStream, syn::
             ::core::cmp::Ord,
             ::core::hash::Hash,
         )]
-        enum MimeType {
+        pub enum MimeType {
             #(#top_idents(#top_idents)),*
         }
 
