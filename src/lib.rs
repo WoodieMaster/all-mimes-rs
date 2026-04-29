@@ -1,14 +1,17 @@
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Display,
     hash::Hash,
+    io::Read,
     iter::{once, repeat},
+    path::{Path, PathBuf},
 };
 
 use proc_macro::TokenStream as Pm1TokenStream;
 use proc_macro2::{Span, TokenStream as Pm2TokenStream};
 use quote::quote;
 use serde_derive::Deserialize;
-use syn::{Ident, spanned::Spanned};
+use syn::{Ident, LitStr, Token, parenthesized, parse::ParseBuffer, spanned::Spanned};
 
 #[derive(Debug, Deserialize)]
 struct MimeDefinitionCsv {
@@ -44,13 +47,64 @@ pub fn generate_mime_ext(input: Pm1TokenStream) -> Pm1TokenStream {
         .into()
 }
 
-struct SourceValue<T> {
-    value: T,
-    span: Span,
+#[derive(Debug)]
+enum ContentType {
+    Csv,
 }
 
+#[derive(Debug)]
+enum ContentSource {
+    File(PathBuf, ContentType),
+    Inline(String, ContentType),
+}
+
+#[derive(Debug)]
 struct LoadConfig {
-    text: SourceValue<String>,
+    sources: Vec<ContentSource>,
+}
+
+fn transform_csv_reader<R: Read>(
+    reader: csv::Reader<R>,
+) -> impl Iterator<Item = syn::Result<(String, MimeInfo)>> {
+    reader
+        .into_deserialize::<MimeDefinitionCsv>()
+        .into_iter()
+        .map(|mime_def| {
+            let mime_def = mime_def.map_err(|e| err(e))?;
+            Ok((
+                mime_def.top,
+                MimeInfo {
+                    sub: mime_def.sub,
+                    extensions: mime_def
+                        .extensions
+                        .split(' ')
+                        .map(ToString::to_string)
+                        .collect(),
+                },
+            ))
+        })
+}
+
+fn load_from_file(
+    file_path: &Path,
+    content_type: ContentType,
+) -> syn::Result<impl Iterator<Item = syn::Result<(String, MimeInfo)>>> {
+    match content_type {
+        ContentType::Csv => {
+            let reader = csv::Reader::from_path(file_path).map_err(|e| err(e))?;
+
+            Ok(transform_csv_reader(reader))
+        }
+    }
+}
+
+fn load_inline(
+    value: &str,
+    content_type: ContentType,
+) -> impl Iterator<Item = syn::Result<(String, MimeInfo)>> {
+    match content_type {
+        ContentType::Csv => transform_csv_reader(csv::Reader::from_reader(value.as_bytes())),
+    }
 }
 
 fn load_mime_info(
@@ -58,33 +112,35 @@ fn load_mime_info(
 ) -> Result<HashMap<String, HashSet<MimeInfo>>, syn::Error> {
     let mut result: HashMap<String, HashSet<MimeInfo>> = HashMap::new();
 
-    let mut reader = csv::Reader::from_reader(load_config.text.value.as_bytes());
-    for mime_def in reader.deserialize::<MimeDefinitionCsv>() {
-        let mime_def = mime_def.map_err(|e| syn::Error::new(load_config.text.span, e))?;
-
-        let mut mime_info = MimeInfo {
-            sub: mime_def.sub,
-            extensions: mime_def
-                .extensions
-                .split(' ')
-                .map(ToString::to_string)
-                .collect(),
+    for source in load_config.sources {
+        let generator: Box<dyn Iterator<Item = _>> = match source {
+            ContentSource::File(ref path_buf, content_type) => {
+                Box::new(load_from_file(path_buf, content_type)?)
+            }
+            ContentSource::Inline(ref content, content_type) => {
+                Box::new(load_inline(content, content_type))
+            }
         };
 
-        match result.get_mut(&mime_def.top) {
-            Some(mime_set) => {
-                if let Some(old_info) = mime_set.get(&mime_info) {
-                    mime_info.extensions.extend(old_info.extensions.clone());
+        for mime_info in generator {
+            let (top, mut mime_info) = mime_info?;
+            let top = top.to_lowercase();
+            mime_info.sub = sanitize_sub(&mime_info.sub);
+
+            match result.get_mut(&top) {
+                Some(mime_set) => {
+                    if let Some(old_info) = mime_set.get(&mime_info) {
+                        mime_info.extensions.extend(old_info.extensions.clone());
+                    }
+                    mime_set.insert(mime_info);
                 }
-                mime_set.insert(mime_info);
-            }
-            None => {
-                let mime_set = HashSet::from_iter(once(mime_info));
-                result.insert(mime_def.top, mime_set);
+                None => {
+                    let mime_set = HashSet::from_iter(once(mime_info));
+                    result.insert(top, mime_set);
+                }
             }
         }
     }
-
     return Ok(result);
 }
 
@@ -94,29 +150,68 @@ struct ExtMapping<'a> {
     ext: &'a str,
 }
 
+fn parse_input_to_load_config(input: Pm2TokenStream) -> syn::Result<LoadConfig> {
+    let sources = syn::parse::Parser::parse2(
+        |v: &ParseBuffer<'_>| {
+            v.parse_terminated(
+                |single_source_input| {
+                    let source_type = single_source_input.parse::<Ident>()?.to_string();
+                    let arg;
+                    parenthesized!(arg in single_source_input);
+
+                    let content = arg.parse::<LitStr>()?.value();
+
+                    let source = match source_type.as_str() {
+                        "file" => {
+                            let content_type = match content.rsplit_once('.') {
+                                Some((_, "csv")) => ContentType::Csv,
+                                _ => {
+                                    return Err(err_span("Unknown file extension", arg.span()));
+                                }
+                            };
+
+                            ContentSource::File(content.into(), content_type)
+                        }
+                        "csv" => ContentSource::Inline(content, ContentType::Csv),
+                        _ => {
+                            return Err(err_span(
+                                format!("Invalid source type {source_type}"),
+                                single_source_input.span(),
+                            ));
+                        }
+                    };
+                    Ok(source)
+                },
+                Token![,],
+            )
+        },
+        input,
+    )?;
+
+    return Ok(dbg!(LoadConfig {
+        sources: sources.into_iter().collect()
+    }));
+}
+
 fn generate_mime_ext_impl(input: Pm2TokenStream) -> Result<Pm2TokenStream, syn::Error> {
     let input_span = input.span();
 
-    let mimes = load_mime_info(LoadConfig {
-        text: SourceValue {
-            value: syn::parse2::<syn::LitStr>(input).unwrap().value(),
-            span: input_span,
-        },
-    })?;
+    let load_config = parse_input_to_load_config(input)?;
+    let mimes = load_mime_info(load_config)?;
 
     if mimes.is_empty() {
-        return Err(syn::Error::new(Span::call_site(), "No mime types provided"));
+        return Err(err_span("No mime types provided", input_span));
     }
 
     // read
     let top_idents = mimes
         .keys()
-        .map(|k| mime_top_to_ident_str(k))
-        .try_fold(Vec::new(), |mut p, c| -> Result<Vec<Ident>, &str> {
+        .map(|k| to_pascal_case(k))
+        .try_fold(Vec::new(), |mut p, c| -> Option<Vec<Ident>> {
             p.push(to_ident(&c?));
-            Ok(p)
+            Some(p)
         })
-        .map_err(|e| syn::Error::new(input_span, e))?;
+        .ok_or_else(|| err_span("Could not convert mime to ident", input_span))?;
     let top_names = mimes.keys().collect::<Vec<_>>();
 
     let ext_with_mime = mimes
@@ -135,21 +230,18 @@ fn generate_mime_ext_impl(input: Pm2TokenStream) -> Result<Pm2TokenStream, syn::
 
     let ext_to_mime_mapping = ext_to_mime_mapping
         .iter()
-        .map(|m| -> Result<Pm2TokenStream, &str> {
+        .map(|m| -> Option<Pm2TokenStream> {
             let ext = m.ext;
-            let top_ident = to_ident(&mime_top_to_ident_str(m.top)?);
-            let sub_ident = to_ident(&mime_sub_to_ident_str(m.sub)?);
+            let top_ident = to_ident(&to_pascal_case(m.top)?);
+            let sub_ident = to_ident(&to_pascal_case(m.sub)?);
 
-            Ok(quote! {(#ext,MimeType::#top_ident(#top_ident::#sub_ident))})
+            Some(quote! {(#ext,MimeType::#top_ident(#top_ident::#sub_ident))})
         })
-        .try_fold(
-            Vec::new(),
-            |mut p, v| -> Result<Vec<Pm2TokenStream>, &str> {
-                p.push(v?);
-                Ok(p)
-            },
-        )
-        .map_err(|e| syn::Error::new(Span::call_site(), e))?;
+        .try_fold(Vec::new(), |mut p, v| -> Option<Vec<Pm2TokenStream>> {
+            p.push(v?);
+            Some(p)
+        })
+        .ok_or_else(|| err("Could not convert mime to ident"))?;
 
     let ext_count = ext_to_mime_mapping.len();
 
@@ -157,7 +249,7 @@ fn generate_mime_ext_impl(input: Pm2TokenStream) -> Result<Pm2TokenStream, syn::
         mimes.iter().map(
             |(top, mime_infos)| match single_top_mime_to_tokens(top, mime_infos) {
                 Ok(v) => v,
-                Err(e) => syn::Error::new(Span::call_site(), e).into_compile_error(),
+                Err(e) => err_span(e, input_span).into_compile_error(),
             },
         );
 
@@ -245,27 +337,17 @@ fn to_ident(string: &str) -> Ident {
     return Ident::new(string, Span::call_site());
 }
 
-fn mime_top_to_ident_str(top: &str) -> Result<String, &'static str> {
+fn capitalize_str(top: &str) -> Option<String> {
     let mut chars = top.chars();
     let ident = format!(
         "{}{}",
-        chars
-            .next()
-            .ok_or("Empty string")?
-            .to_uppercase()
-            .next()
-            .ok_or("Char cannot be lowercased")?,
-        chars
-            .map(|c| c.to_lowercase().next().ok_or("Char cannot be lowercased"))
-            .try_fold(String::with_capacity(top.len() - 1), |mut prev, el| {
-                prev.push(el?);
-                Ok(prev)
-            })?
+        chars.next()?.to_uppercase().next()?,
+        chars.collect::<String>()
     );
-    Ok(ident)
+    Some(ident)
 }
 
-fn mime_sub_to_ident_str(sub: &str) -> Result<String, &'static str> {
+fn to_pascal_case(sub: &str) -> Option<String> {
     let initial_str = if !sub.chars().next().unwrap().is_alphabetic() {
         let mut s = String::with_capacity(sub.len() + 1);
         s.push('_');
@@ -277,35 +359,72 @@ fn mime_sub_to_ident_str(sub: &str) -> Result<String, &'static str> {
     let string = sub
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(mime_top_to_ident_str)
+        .map(capitalize_str)
         .try_fold(initial_str, |mut p, part| {
             p.push_str(&part?);
-            Ok(p)
+            Some(p)
         })?;
 
-    return Ok(string);
+    return Some(string);
+}
+
+fn to_screaming_snake_case(sub: &str) -> Option<String> {
+    let mut string = if !sub.chars().next().unwrap().is_alphabetic() {
+        // in case of numbers
+        let mut s = String::with_capacity(sub.len() + 1);
+        s.push('_');
+        s
+    } else {
+        String::with_capacity(sub.len())
+    };
+
+    string.push_str(
+        &sub.split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_uppercase())
+            .reduce(|mut p, part| {
+                p.push('_');
+                p.push_str(&part);
+                p
+            })?,
+    );
+
+    return Some(string);
+}
+
+fn err(msg: impl Display) -> syn::Error {
+    return syn::Error::new(Span::call_site(), msg);
+}
+
+fn err_span(msg: impl Display, span: Span) -> syn::Error {
+    return syn::Error::new(span, msg);
 }
 
 fn single_top_mime_to_tokens(
     top_str: &str,
     mimes: &HashSet<MimeInfo>,
-) -> Result<Pm2TokenStream, &'static str> {
-    let ident = to_ident(&mime_top_to_ident_str(top_str)?);
+) -> syn::Result<Pm2TokenStream> {
+    let ident = to_ident(
+        &to_pascal_case(top_str).ok_or_else(|| err("Could not convert top to identifier"))?,
+    );
+
+    let top_const_ident_str =
+        to_screaming_snake_case(top_str).ok_or_else(|| err("Could not convert to ident"))?;
 
     let sub_count = mimes.len();
 
     let sub_to_ext_const_ident = {
-        let mut string = top_str.to_uppercase();
+        let mut string = top_const_ident_str.clone();
         string.push_str("_EXT");
         to_ident(&string)
     };
     let sub_to_str_const_ident = {
-        let mut string = top_str.to_uppercase();
+        let mut string = top_const_ident_str.clone();
         string.push_str("_STR");
         to_ident(&string)
     };
     let sub_from_str_const_ident = {
-        let mut string = top_str.to_uppercase();
+        let mut string = top_const_ident_str;
         string.push_str("_SUB");
         to_ident(&string)
     };
@@ -314,11 +433,12 @@ fn single_top_mime_to_tokens(
 
     let sub_idents = sub_strs
         .clone()
-        .map(|v| mime_sub_to_ident_str(v))
+        .map(|v| to_pascal_case(v))
         .try_fold(Vec::new(), |mut p, v| {
             p.push(to_ident(&v?));
-            Ok(p)
-        })?;
+            Some(p)
+        })
+        .ok_or_else(|| err("Could not convert sub to identifier"))?;
     let sub_idx = 0..(sub_count as isize);
 
     let sub_main_ext = mimes
@@ -333,9 +453,9 @@ fn single_top_mime_to_tokens(
 
     let str_to_sub_mapper = sub_strs_sorted.iter().map(|m| {
         let string = m;
-        let sub_ident = match mime_sub_to_ident_str(m) {
-            Ok(v) => to_ident(&v),
-            Err(e) => return syn::Error::new(Span::call_site(), e).into_compile_error(),
+        let sub_ident = match to_pascal_case(m) {
+            Some(v) => to_ident(&v),
+            None => return err("Could not convert to identifier").into_compile_error(),
         };
         quote! {
             (#string, #ident::#sub_ident)
@@ -395,4 +515,9 @@ fn single_top_mime_to_tokens(
     };
 
     Ok(result)
+}
+
+fn sanitize_sub(s: &str) -> String {
+    s.trim_end_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
 }
